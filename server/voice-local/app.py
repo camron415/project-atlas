@@ -1808,7 +1808,8 @@ CHOICE_NOTE = (
     "Do not call because a word appeared, to be helpful, or with an empty target. "
     "A story is not a call. On a call, set spoken_ack to one short true clause. Otherwise call nothing. "
     "Call send_to_cursor only when he asks you to start real work: an edit, a test run, or a harness change. "
-    "The gist is one plain sentence of that job. You do not start it. He must say yes after he hears you."
+    "The gist is one plain sentence of that job. You do not start it. He must say yes after he hears you. "
+    "Never tell him to say yes, and never say you will send a cursor job, unless you call send_to_cursor in this turn."
 )
 PLUS_NOTE = (
     "The lookup already ran. He has heard one short line that you are checking. "
@@ -1976,6 +1977,11 @@ def qwen_choice(user_text: str, content: str, brain: str, practice_slot: str):
         return
     chosen = next((call for call in calls if accepted_call(call["name"], call["args"])), None)
     if chosen is None:
+        forced = cursor_bridge.coerce_proposal(text, user_text) if text else ""
+        if forced:
+            print(f"cursor coerce {forced[:160]!r}", flush=True)
+            yield {"type": "text", "text": forced}
+            return
         print(f"qwen {brain} worker={decider} choice=chat", flush=True)
         if text:
             yield {"type": "text", "text": text}

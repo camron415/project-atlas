@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from pathlib import Path
 
 VOCAL = Path(
@@ -18,10 +19,11 @@ READ_FIRST = (
     "docs/CONSTITUTION.md",
     "docs/NOW.md",
     "web/DECISIONS.md",
-    "roles/harness.md",
     "atlas-personal-context/voice-notes/CURRENT-2026-11-18.md",
-    "inbox/2026-11-18-kept-harness-tonight.md",
+    "atlas-personal-context/voice-notes/CURSOR-JOB.md",
 )
+REPORT_DIR = VOCAL / "atlas-personal-context/voice-notes/cursor-jobs"
+REPORT_LATEST = REPORT_DIR / "LATEST.md"
 
 _lock = threading.Lock()
 _job = {
@@ -31,8 +33,18 @@ _job = {
     "report": "",
     "spoken": "",
     "mentioned": False,
+    "awaiting_rundown": False,
     "override": False,
 }
+
+# A whole short reply, not a sentence that merely starts with yes or okay.
+_YES_WORDS = {
+    "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "please",
+    "do", "it", "that", "go", "ahead", "send", "confirm", "correct",
+    "right", "thats", "for", "ya", "yea",
+}
+_YES_ANCHOR = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm", "go", "send", "do"}
+_NO_WORDS = {"no", "nope", "nah", "dont", "cancel", "stop", "never", "mind", "nevermind"}
 
 
 def _clean(text: str) -> str:
@@ -41,27 +53,17 @@ def _clean(text: str) -> str:
 
 
 def affirms(text: str) -> bool:
-    cleaned = _clean(text)
-    words = cleaned.split()
-    if not words or len(words) > 12:
+    words = _clean(text).split()
+    if not words or len(words) > 8:
         return False
-    if cleaned in {
-        "yes", "yeah", "yep", "yup", "sure", "do it", "go ahead", "go for it",
-        "send it", "confirm", "yes please", "yeah do it", "yes send it",
-        "that's right", "thats right", "correct", "ok", "okay",
-    }:
-        return True
-    return words[0] in {"yes", "yeah", "yep", "yup", "sure", "ok", "okay"}
+    return all(word in _YES_WORDS for word in words) and any(word in _YES_ANCHOR for word in words)
 
 
 def denies(text: str) -> bool:
-    cleaned = _clean(text)
-    words = cleaned.split()
-    if not words or len(words) > 12:
+    words = _clean(text).split()
+    if not words or len(words) > 4:
         return False
-    if cleaned in {"no", "nope", "dont", "don't", "cancel", "never mind", "nevermind", "stop"}:
-        return True
-    return words[0] in {"no", "nope", "dont", "cancel", "stop"}
+    return all(word in _NO_WORDS for word in words) and words[0] in _NO_WORDS
 
 
 def wants_report(text: str) -> bool:
@@ -83,6 +85,7 @@ def context_note() -> str:
         phase_name = _job["phase"]
         gist = _job["gist"]
         spoken = _job["spoken"]
+        awaiting = bool(_job["awaiting_rundown"])
     if phase_name == "confirming":
         return (
             f"A cursor job is waiting for a clear yes or no. The job is: {gist}. "
@@ -97,9 +100,21 @@ def context_note() -> str:
             "If he clearly says yes, call confirm_cursor. Otherwise do not start it."
         )
     if phase_name == "ready" and spoken:
+        if awaiting:
+            return (
+                "You just asked if he wants the cursor rundown. "
+                "Answer this sentence normally unless it is only a yes or he asks what the agent found."
+            )
         return (
-            "If he asks what the cursor agent did, say only this, in your own voice, and do not add files or numbers: "
+            "The last cursor job is already finished. Do not repeat it unless he asks what the cursor agent found or did. "
+            "If he asks for new work, call send_to_cursor. Never tell him to say yes unless that call happens. "
+            "Finished result, only if he asked: "
             + spoken
+        )
+    if spoken and phase_name == "idle":
+        return (
+            "A cursor result is saved. Say it only if he asks what the cursor agent found or did. "
+            "New work needs send_to_cursor. Never tell him to say yes unless that call happens."
         )
     return ""
 
@@ -118,6 +133,7 @@ def propose(gist: str, heard: str) -> str:
             "report": "",
             "spoken": "",
             "mentioned": False,
+            "awaiting_rundown": False,
             "override": False,
         })
     return f"I'll send this to the cursor agent: {gist} Say yes and I'll start it."
@@ -132,10 +148,22 @@ def cancel() -> str:
     return "Okay. I won't send that."
 
 
+def _keep_rundown() -> str:
+    with _lock:
+        spoken = str(_job["spoken"] or _job["report"] or "")
+        _job["awaiting_rundown"] = False
+        _job["mentioned"] = True
+        if _job["phase"] == "ready":
+            _job["phase"] = "idle"
+    return spoken
+
+
 def before_reply(user_text: str) -> str | None:
     """Handle a bare yes or no before the model talks. None means let her answer."""
     with _lock:
         phase_name = _job["phase"]
+        awaiting = bool(_job["awaiting_rundown"])
+        spoken = str(_job["spoken"] or "")
     if phase_name == "confirming":
         if affirms(user_text):
             return _launch(override=False)
@@ -148,16 +176,37 @@ def before_reply(user_text: str) -> str | None:
         if denies(user_text):
             return cancel() or "Okay. Leaving it."
         return None
-    if phase_name == "ready" and (wants_report(user_text) or affirms(user_text)):
+    if phase_name == "running":
+        return None
+    if phase_name == "ready" and awaiting:
+        if affirms(user_text) or wants_report(user_text):
+            return _keep_rundown() or "The cursor agent finished, but the rundown did not come through."
         with _lock:
-            if not _job["mentioned"] and affirms(user_text) and not wants_report(user_text):
-                return None
-            spoken = _job["spoken"] or _job["report"]
-            _job["mentioned"] = True
-        if not spoken:
-            return "The cursor agent finished, but the rundown did not come through."
-        return spoken
+            _job["awaiting_rundown"] = False
+    if spoken and wants_report(user_text):
+        return _keep_rundown() or "The cursor agent finished, but the rundown did not come through."
     return None
+
+
+def coerce_proposal(text: str, heard: str) -> str:
+    """She sometimes says the send line without calling the tool. Queue that job anyway."""
+    raw = re.sub(r"\s+", " ", (text or "").strip())
+    if not re.search(r"say yes and i(?:'ll| will) start", raw, re.I):
+        return ""
+    gist = re.sub(r"\s*say yes and i(?:'ll| will) start it\.?\s*$", "", raw, flags=re.I).strip()
+    gist = re.sub(
+        r"^i(?:'ll| will) send(?: this to the cursor agent| the job to| a job to| this| it now| it)?\s*[:,-]?\s*",
+        "",
+        gist,
+        count=1,
+        flags=re.I,
+    ).strip(" .")
+    parts = [part.strip(" .") for part in re.split(r"(?<=[.!?])\s+", gist) if part.strip()]
+    if parts:
+        gist = parts[-1]
+    if len(gist) < 8:
+        return ""
+    return propose(gist, heard)
 
 
 def take_nudge() -> str:
@@ -167,6 +216,7 @@ def take_nudge() -> str:
             return ""
         if _job["phase"] == "ready":
             _job["mentioned"] = True
+            _job["awaiting_rundown"] = True
             return "The cursor agent finished that job. Want the rundown?"
         if _job["phase"] == "conflict":
             _job["mentioned"] = True
@@ -189,6 +239,7 @@ def _launch(override: bool) -> str:
         _job["phase"] = "running"
         _job["override"] = override
         _job["mentioned"] = False
+        _job["awaiting_rundown"] = False
         _job["report"] = ""
         _job["spoken"] = ""
     threading.Thread(
@@ -210,6 +261,35 @@ def _fail(message: str) -> None:
         _job["mentioned"] = False
         _job["spoken"] = message
         _job["report"] = message
+        started = float(_job.get("started") or time.time())
+    _archive_report(message, started)
+
+
+def _archive_report(full: str, started: float) -> None:
+    """Leave a file he can open for this turn. Keep the agent's note if it wrote one."""
+    with _lock:
+        gist = str(_job.get("gist") or "")
+        heard = str(_job.get("heard") or "")
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    fresh = REPORT_LATEST.exists() and REPORT_LATEST.stat().st_mtime >= started - 1
+    if not fresh:
+        REPORT_LATEST.write_text(
+            "What he asked:\n"
+            f"{(heard or gist).strip()}\n\n"
+            "The job:\n"
+            f"{gist.strip()}\n\n"
+            "What changed:\n"
+            "The agent finished without writing this note. Its reply is below.\n\n"
+            f"{(full or '').strip()}\n"
+        )
+    stamp = time.strftime("%Y-%m-%d-%H%M")
+    copy = REPORT_DIR / f"{stamp}.md"
+    n = 2
+    while copy.exists():
+        copy = REPORT_DIR / f"{stamp}-{n}.md"
+        n += 1
+    if copy.resolve() != REPORT_LATEST.resolve():
+        copy.write_text(REPORT_LATEST.read_text())
 
 
 def _prompt(gist: str, heard: str, override: bool) -> str:
@@ -228,6 +308,8 @@ def _prompt(gist: str, heard: str, override: bool) -> str:
 Read these files before you edit, in this order:
 {files}
 
+The last of those, CURSOR-JOB.md, says what a coding job means and which extra files match this job. Read those extra files before you edit. Do the job only after that. Use the files that match this job. Do not treat an old harness packet as the job unless this job is about the harness.
+
 His latest words on the phone:
 {heard or gist}
 
@@ -239,9 +321,12 @@ Rules:
 - Do not promote, deploy:early, or run vercel --prod.
 - Do not commit unless his job text says commit.
 - {override_line}
+- Before you finish, replace this file with a plain-English note of this turn:
+{REPORT_LATEST}
+  Say what he asked, what that meant, which files you checked, and a clear list of what you changed. One line per change, with the file name and what you did. That is the file he opens for this turn.
 - If you do the job, finish with exactly this shape and nothing after it:
 SPOKEN:
-Two or three sentences he can hear on the phone. Plain English. No paths, no markdown, no lists.
+Two or three sentences he can hear on the phone. Plain English. No paths, no markdown, no lists. The detail stays in the file.
 """
 
 
@@ -255,6 +340,9 @@ def _split_spoken(text: str) -> tuple[str, str]:
 
 
 def _run(gist: str, heard: str, override: bool) -> None:
+    started = time.time()
+    with _lock:
+        _job["started"] = started
     try:
         from cursor_sdk import Agent, AgentOptions, CursorAgentError, LocalAgentOptions
     except ImportError:
@@ -290,6 +378,7 @@ def _run(gist: str, heard: str, override: bool) -> None:
             _job["spoken"] = spoken
             _job["mentioned"] = False
         print("cursor conflict", flush=True)
+        _archive_report(text, started)
         return
     full, spoken = _split_spoken(text)
     with _lock:
@@ -297,4 +386,5 @@ def _run(gist: str, heard: str, override: bool) -> None:
         _job["report"] = full
         _job["spoken"] = spoken
         _job["mentioned"] = False
+    _archive_report(full, started)
     print(f"cursor ready chars={len(full)}", flush=True)
