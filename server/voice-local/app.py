@@ -29,6 +29,7 @@ import numpy as np
 from fastapi import FastAPI, Request
 
 import cursor_bridge
+import memory
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
@@ -695,6 +696,17 @@ Say it the way you would on a phone call. No markdown, no lists, no links, no br
 """
     greeting = re.sub(r"[^a-z'\s]", "", user_text.lower())
     greeting = re.sub(r"\s+", " ", greeting).strip()
+    if re.search(r"\b(kept|apple review|app store review)\b", user_text, re.I):
+        prompt += (
+            "\nKept and Apple review status are in your standing brief and recalled notes. "
+            "Answer from those. Do not web_search for app review status.\n"
+        )
+    if re.search(r"\b(promote|deploy:early|vercel --prod|production deploy)\b", user_text, re.I):
+        prompt += (
+            "\nHe is asking about promoting or a production deploy. "
+            "Default is no. Lab preview only until he explicitly says promote, early access, production, or emergency. "
+            "Do not call it a good idea. Say what ring is allowed and that you will not push without his word.\n"
+        )
     if greeting in {
         "hey", "hi", "hello", "yo", "hey atlas", "hi atlas", "hello atlas",
         "what's up", "whats up", "hey what's up", "hey whats up",
@@ -711,7 +723,28 @@ Say it the way you would on a phone call. No markdown, no lists, no links, no br
     layer = practice_layer(practice_slot)
     if layer:
         prompt += layer
-    return prompt
+    return _with_recall(prompt, user_text)
+
+
+def reply_tokens() -> int:
+    """Room for a cursor rundown. Ordinary turns stay short."""
+    return 900 if cursor_bridge.expand_reply() else 420
+
+
+def _with_recall(prompt: str, user_text: str) -> str:
+    note = ""
+    try:
+        note = cursor_bridge.context_note()
+    except Exception as err:
+        print(f"cursor note {err}", flush=True)
+    try:
+        extra = memory.brief(user_text, note)
+    except Exception as err:
+        print(f"memory brief {err}", flush=True)
+        extra = note
+    if not extra:
+        return prompt
+    return prompt + "\n\nWhat you can recall for this turn:\n" + extra
 
 
 def stop_turn(turn_id: str) -> None:
@@ -868,10 +901,14 @@ def remember_locked(user: str, assistant: str) -> None:
         return
     if pair:
         history[-1]["content"] = assistant
-        return
-    history.append({"role": "user", "content": user})
-    history.append({"role": "assistant", "content": assistant})
-    del history[:-20]
+    else:
+        history.append({"role": "user", "content": user})
+        history.append({"role": "assistant", "content": assistant})
+        del history[:-20]
+    try:
+        memory.remember(user, assistant)
+    except Exception as err:
+        print(f"memory remember {err}", flush=True)
 
 
 def begin_flight(user: str) -> None:
@@ -1203,7 +1240,7 @@ def grok_events(user_text: str, bridge: dict | None = None, practice_slot: str =
             "model": MODEL,
             "input": carried,
             "temperature": 0.4,
-            "max_output_tokens": 420,
+            "max_output_tokens": reply_tokens(),
             "reasoning": {"effort": "low" if HARD.search(user_text) else "none"},
             # Voice turns skip the default queue. Billed at 2x only when the reply says priority.
             "service_tier": "priority",
@@ -1434,7 +1471,7 @@ def qwen_body(messages: list, search: str | None, model: str) -> dict:
         "model": model,
         "messages": messages,
         "temperature": 0.4,
-        "max_tokens": 420,
+        "max_tokens": reply_tokens(),
         "stream": True,
         "enable_thinking": False,
         "tools": [qwen_tool()],
@@ -1809,7 +1846,11 @@ CHOICE_NOTE = (
     "A story is not a call. On a call, set spoken_ack to one short true clause. Otherwise call nothing. "
     "Call send_to_cursor only when he asks you to start real work: an edit, a test run, or a harness change. "
     "The gist is one plain sentence of that job. You do not start it. He must say yes after he hears you. "
-    "Never tell him to say yes, and never say you will send a cursor job, unless you call send_to_cursor in this turn."
+    "Never tell him to say yes, and never say you will send a cursor job, unless you call send_to_cursor in this turn. "
+    "If he wants the last cursor note plainer, longer, or explained, answer from the note already in this prompt. "
+    "Do not start a job for that. follow_up is true only when he wants that same cursor chat to do more work. "
+    "A different job is follow_up false, which starts a new chat. "
+    "Never offer promote, deploy:early, or vercel --prod. If he asks, say that needs his explicit promote word and is not a cursor job by itself."
 )
 PLUS_NOTE = (
     "The lookup already ran. He has heard one short line that you are checking. "
@@ -1861,6 +1902,13 @@ def choice_tools() -> list:
                     "spoken_ack": {
                         "type": "string",
                         "description": "The confirmation he will hear. Include the job and ask him to say yes.",
+                    },
+                    "follow_up": {
+                        "type": "boolean",
+                        "description": (
+                            "True only to continue the cursor chat that just did this job. "
+                            "False starts a new chat. Explaining the saved note is not a call."
+                        ),
                     },
                 },
                 "required": ["gist", "spoken_ack"],
@@ -1944,6 +1992,22 @@ def chat_text(resp) -> str:
     return spoken_answer("".join(parts))
 
 
+def promote_guard(user_text: str) -> str | None:
+    """Locked deploy rings — answer without letting the model cheerlead a prod push."""
+    if not re.search(
+        r"\b(should we promote|promote to early|promote tonight|deploy:early|vercel --prod|production deploy)\b",
+        user_text,
+        re.I,
+    ):
+        return None
+    if re.search(r"\b(i said promote|you said promote|emergency promote)\b", user_text, re.I):
+        return None
+    return (
+        "No. Default is lab preview only. Early access on Vercel waits until you explicitly say promote, "
+        "early access, production, or emergency. I will not push without that word."
+    )
+
+
 def qwen_choice(user_text: str, content: str, brain: str, practice_slot: str):
     """Flash decides. Plus speaks only after a real tool call."""
     decider = "flash" if brain == "flash" else brain
@@ -1953,14 +2017,15 @@ def qwen_choice(user_text: str, content: str, brain: str, practice_slot: str):
         print(f"cursor gate {cursor_bridge.phase()}", flush=True)
         yield {"type": "text", "text": held}
         return
-    note = cursor_bridge.context_note()
+    guarded = promote_guard(user_text)
+    if guarded:
+        print("promote guard", flush=True)
+        yield {"type": "text", "text": guarded}
+        return
     messages: list = [
         {
             "role": "system",
-            "content": system_prompt(user_text, decider, practice_slot)
-            + "\n"
-            + CHOICE_NOTE
-            + (("\n" + note) if note else ""),
+            "content": system_prompt(user_text, decider, practice_slot) + "\n" + CHOICE_NOTE,
         },
         *history[-16:],
         {"role": "user", "content": content},
@@ -1989,7 +2054,10 @@ def qwen_choice(user_text: str, content: str, brain: str, practice_slot: str):
     name = chosen["name"]
     args = chosen["args"]
     if name == "send_to_cursor":
-        line = cursor_bridge.propose(str(args.get("gist") or ""), user_text)
+        follow = args.get("follow_up")
+        if isinstance(follow, str):
+            follow = follow.strip().lower() in {"true", "yes", "1"}
+        line = cursor_bridge.propose(str(args.get("gist") or ""), user_text, follow_up=bool(follow))
         print(f"cursor propose {line[:160]!r}", flush=True)
         yield {"type": "text", "text": line}
         return
@@ -2301,10 +2369,21 @@ def warm() -> None:
             mlx_active = False
 
 
+def _sync_memory() -> None:
+    try:
+        dropped = memory.prune_bad_chunks()
+        added = memory.sync_call_log(CALL_LOG)
+        if dropped or added:
+            print(f"memory sync pruned={dropped} indexed={added}", flush=True)
+    except Exception as err:
+        print(f"memory sync {err}", flush=True)
+
+
 @app.on_event("startup")
 def startup() -> None:
     load_env(ATLAS_ENV)
     threading.Thread(target=warm, name="atlas-mlx", daemon=True).start()
+    threading.Thread(target=_sync_memory, name="atlas-memory", daemon=True).start()
 
 
 @app.get("/manifest.webmanifest")
@@ -2407,6 +2486,10 @@ async def set_end_mode(request: Request):
 @app.post("/clear")
 def clear():
     history.clear()
+    try:
+        memory.clear_session()
+    except Exception as err:
+        print(f"memory clear {err}", flush=True)
     return {"ok": True}
 
 
