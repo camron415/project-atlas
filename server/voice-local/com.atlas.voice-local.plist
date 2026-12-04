@@ -21,6 +21,8 @@
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>ATLAS_LOCAL_VOICE</key>
+    <string>0</string>
   </dict>
   <key>StandardOutPath</key>
   <string>/Users/camront/Library/Application Support/Atlas/voice.log</string>

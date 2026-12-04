@@ -1030,12 +1030,22 @@ def on_mlx(fn):
     return value
 
 
+def local_voice_enabled() -> bool:
+    """Kokoro and Parakeet. Off on the login server; the phone speaks and hears."""
+    return os.environ.get("ATLAS_LOCAL_VOICE", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+LOCAL_VOICE_OFF = "The phone speaks and hears. This Mac is not running Kokoro or Parakeet."
+
+
 def synth_chunks(text: str):
     """One clip per phrase, so the phone does not join audio mid-sentence."""
     text = speakable(text)
     if not text:
         return
     tts = models["tts"]
+    if tts is None:
+        raise RuntimeError(LOCAL_VOICE_OFF)
     kwargs = {"text": text, "voice": VOICE, "speed": SPEED, "lang_code": LANG}
     try:
         generated = tts.generate(**kwargs)
@@ -1097,7 +1107,10 @@ def stream_synth(text: str):
 
 
 def transcribe_impl(path: str) -> str:
-    result = models["stt"].transcribe(path)
+    stt = models["stt"]
+    if stt is None:
+        raise RuntimeError(LOCAL_VOICE_OFF)
+    result = stt.transcribe(path)
     return speakable(getattr(result, "text", "") or "")
 
 
@@ -2332,24 +2345,28 @@ def warm() -> None:
         except Exception as err:
             turn_state["error"] = str(err)
             print(f"Smart Turn unavailable, pauses use the timer: {err}", flush=True)
-        models["detail"] = "Loading Kokoro…"
-        from mlx_audio.tts.utils import load_model
+        if local_voice_enabled():
+            models["detail"] = "Loading Kokoro…"
+            from mlx_audio.tts.utils import load_model
 
-        models["tts"] = load_model("mlx-community/Kokoro-82M-bf16")
-        models["detail"] = "Loading Parakeet…"
-        from parakeet_mlx import from_pretrained
+            models["tts"] = load_model("mlx-community/Kokoro-82M-bf16")
+            models["detail"] = "Loading Parakeet…"
+            from parakeet_mlx import from_pretrained
 
-        models["stt"] = from_pretrained("mlx-community/parakeet-tdt-0.6b-v3")
-        models["detail"] = "Warming the voice…"
-        models["hold_wav"] = synthesize_impl(HOLD_LINE)
-        models["greet_wav"] = synthesize_impl(GREETING)
-        silence = silence_wav()
-        try:
-            transcribe_impl(silence)
-        finally:
-            os.unlink(silence)
+            models["stt"] = from_pretrained("mlx-community/parakeet-tdt-0.6b-v3")
+            models["detail"] = "Warming the voice…"
+            models["hold_wav"] = synthesize_impl(HOLD_LINE)
+            models["greet_wav"] = synthesize_impl(GREETING)
+            silence = silence_wav()
+            try:
+                transcribe_impl(silence)
+            finally:
+                os.unlink(silence)
+            models["detail"] = f"Kokoro {VOICE} · Parakeet · Plus · {QWEN_MODEL}"
+        else:
+            models["detail"] = f"Phone voice · Smart Turn · Plus · {QWEN_MODEL}"
+            print("Atlas skipped Kokoro and Parakeet (ATLAS_LOCAL_VOICE=0)", flush=True)
         models["ready"] = True
-        models["detail"] = f"Kokoro {VOICE} · Parakeet · Plus · {QWEN_MODEL}"
         print(f"Atlas voice ready on http://127.0.0.1:{PORT}", flush=True)
         print(f"Phone gate file: {GATE_PATH}", flush=True)
     except Exception as err:
@@ -2563,6 +2580,8 @@ async def hear(request: Request):
     """Live caption only — does not start a turn or touch history."""
     if not models["ready"]:
         return JSONResponse({"error": models["detail"]}, status_code=503)
+    if models.get("stt") is None:
+        return JSONResponse({"error": LOCAL_VOICE_OFF}, status_code=503)
     with turn_lock:
         if active_turn.get("id"):
             return JSONResponse({"text": "", "busy": True})
@@ -2747,6 +2766,10 @@ async def turn(request: Request):
         spoken_hold = False
         try:
             if wav_path:
+                if models.get("stt") is None:
+                    yield sse("error", {"message": LOCAL_VOICE_OFF})
+                    yield sse("done", {"text": "", "timing": timing})
+                    return
                 yield sse("status", {"stage": "hearing", "detail": "Hearing you…"})
                 heard_at = time.perf_counter()
                 user_text = on_mlx(lambda: transcribe_impl(wav_path))
