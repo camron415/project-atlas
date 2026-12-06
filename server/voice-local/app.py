@@ -29,6 +29,8 @@ import numpy as np
 from fastapi import FastAPI, Request
 
 import cursor_bridge
+import desk
+import early
 import memory
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
@@ -909,6 +911,10 @@ def remember_locked(user: str, assistant: str) -> None:
         memory.remember(user, assistant)
     except Exception as err:
         print(f"memory remember {err}", flush=True)
+    try:
+        desk.note_turn(user, assistant)
+    except Exception as err:
+        print(f"desk topic {err}", flush=True)
 
 
 def begin_flight(user: str) -> None:
@@ -1863,7 +1869,11 @@ CHOICE_NOTE = (
     "If he wants the last cursor note plainer, longer, or explained, answer from the note already in this prompt. "
     "Do not start a job for that. follow_up is true only when he wants that same cursor chat to do more work. "
     "A different job is follow_up false, which starts a new chat. "
-    "Never offer promote, deploy:early, or vercel --prod. If he asks, say that needs his explicit promote word and is not a cursor job by itself."
+    "Never offer promote, deploy:early, or vercel --prod. If he asks, say that needs his explicit promote word and is not a cursor job by itself. "
+    "Our calls, yesterday, last time, we said, and do you remember are his history, not web_search. "
+    "A short who-was-the-guest follow-up stays on the Topic line. "
+    "When he is adding to a list or asks you to read one, call append_line or read_page. "
+    "Say the tool's line back. Do not claim you added something unless you call append_line."
 )
 PLUS_NOTE = (
     "The lookup already ran. He has heard one short line that you are checking. "
@@ -1928,12 +1938,66 @@ def choice_tools() -> list:
             },
         },
     }
-    return [web, qwen_tool(), cursor]
+    desk_read = {
+        "type": "function",
+        "function": {
+            "name": "read_page",
+            "description": (
+                "Read one of his lists: groceries, ideas, or todos. "
+                "Call when he asks what is on a list or to read it back. Do not call for a story."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Page name, such as groceries or ideas."},
+                },
+                "required": ["name"],
+            },
+        },
+    }
+    desk_add = {
+        "type": "function",
+        "function": {
+            "name": "append_line",
+            "description": (
+                "Add one line to a named list. Call only when he is listing or says to add it. "
+                "The text is the item itself, not his whole sentence."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Page name, such as groceries or ideas."},
+                    "text": {"type": "string", "description": "The one line to add."},
+                },
+                "required": ["name", "text"],
+            },
+        },
+    }
+    return [web, qwen_tool(), cursor, desk_read, desk_add]
+
+
+def remembers_us(user_text: str) -> bool:
+    """His own calls, not a public fact. web_search should not win this."""
+    if re.search(
+        r"\b(weather|forecast|score|price|stock|news|hours|open|costco)\b",
+        user_text,
+        re.I,
+    ):
+        return False
+    return bool(re.search(
+        r"\b(yesterday|last time|do you remember|our (call|calls|conversation|chat)|we (said|talked|discussed))\b",
+        user_text,
+        re.I,
+    ))
 
 
 def accepted_call(name: str, args: dict) -> bool:
     if name == "send_to_cursor":
         return bool(str(args.get("gist") or "").strip())
+    if name == "read_page":
+        return True
+    if name == "append_line":
+        return bool(str(args.get("text") or "").strip())
     if name == "web_search":
         return bool(str(args.get("query") or "").strip())
     if name != "look_at_code":
@@ -2021,8 +2085,147 @@ def promote_guard(user_text: str) -> str | None:
     )
 
 
+IDENTITY = """You are Atlas, Camron's phone voice. He lives in Salt Lake City with Camila and is building Halo and you.
+The phone hears him and speaks your replies. This Mac does not run Kokoro or Parakeet.
+You are Qwen Flash for ordinary talk. Qwen Plus runs only after a check. Grok is optional on the call screen.
+You can read and add named lists, search the web, and read his files, but only by checking. Cursor edits code only after he says yes to a job you have stated.
+The card is what you know, with dates. Recent sentences follow as messages.
+If the answer is on the card or in those sentences, say it. Never say you cannot remember or have no record when the card can be checked.
+If it is not there, reply with only <check>the question</check>.
+Lists: <check>list add groceries: oat milk</check> or <check>list read groceries</check>.
+Cursor: <check>cursor: one sentence of the job</check> only when he asked to start real code work.
+Do not offer a job, a list, or a search unless he asked. Do not invent a price, a product, a file, or a lookup.
+A greeting is one short greeting and nothing else.
+Say it as a phone call. No markdown and no links.
+"""
+
+_preview_lock = threading.Lock()
+_preview = {"query": "", "result": "", "done": True, "busy": False}
+
+
+def plain_body(messages: list, model: str, tokens: int) -> dict:
+    body = qwen_body(messages, None, model)
+    body.pop("tools", None)
+    body["max_tokens"] = tokens
+    body["temperature"] = 0.2
+    return body
+
+
+def run_check(question: str, user_text: str, card: str) -> str:
+    """One check: a list, a cursor yes-ask, or a Plus lookup. Ordinary talk never calls this."""
+    q = re.sub(r"\s+", " ", (question or "")).strip()
+    low = q.lower()
+    if low.startswith("list add"):
+        head, _, item = q.partition(":")
+        name = head[8:].strip()
+        return desk.append_line(name, item.strip())
+    if low.startswith("list read"):
+        return desk.read_page(q[9:].strip())
+    if low.startswith("cursor:"):
+        gist = q.split(":", 1)[1].strip()
+        return cursor_bridge.propose(gist, user_text, follow_up=False)
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Answer in a few spoken sentences. Prices and products come only from the search. "
+                "His files and past calls come only from the card and a file result.\n" + card[:1500]
+            ),
+        },
+        {"role": "user", "content": q},
+    ]
+    parts: list[str] = []
+    ack = {"type": "preface", "sentence": "I'll check.", "detail": "Looking that up…", "worker": "plus"}
+    try:
+        for event in qwen_live_search(messages, QWEN_MODEL, ack):
+            if event.get("type") == "text" and event.get("text"):
+                parts.append(event["text"])
+    except RuntimeError as err:
+        print(f"check failed {err}", flush=True)
+        return "I couldn't check that."
+    said = " ".join(parts).strip()
+    if said:
+        try:
+            memory.remember_document(f"Lookup: {q}\n{said}", "lookup")
+        except Exception as err:
+            print(f"lookup save {err}", flush=True)
+    return said or "I couldn't check that."
+
+
+def classify_partial(text: str) -> str:
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Reply none, or one short lookup question. "
+                "none unless he is asking for a live price, the news, the weather, or a specific file. "
+                "Stories and theories are none."
+            ),
+        },
+        {"role": "user", "content": (text or "")[-500:]},
+    ]
+    try:
+        said = chat_text(open_qwen(plain_body(messages, QWEN_FLASH, 24))).strip()
+    except RuntimeError as err:
+        print(f"preview classify {err}", flush=True)
+        return ""
+    if not said or said.lower().startswith("none"):
+        return ""
+    return said[:180]
+
+
+def preview_start(text: str) -> None:
+    text = (text or "").strip()
+    if len(text.split()) < 4:
+        return
+    with _preview_lock:
+        if _preview["busy"]:
+            return
+        _preview["busy"] = True
+
+    def run() -> None:
+        try:
+            query = classify_partial(text)
+            if not query:
+                return
+            with _preview_lock:
+                _preview.update(query=query, result="", done=False)
+            result = run_check(query, text, memory.card(text))
+            with _preview_lock:
+                if _preview.get("query") == query:
+                    _preview["result"] = result
+                    _preview["done"] = True
+        finally:
+            with _preview_lock:
+                _preview["busy"] = False
+
+    threading.Thread(target=run, name="atlas-preview", daemon=True).start()
+
+
+def preview_ready(final: str) -> str:
+    with _preview_lock:
+        query = str(_preview.get("query") or "")
+        done = bool(_preview.get("done"))
+        result = str(_preview.get("result") or "")
+    if not early.same_question(query, final):
+        with _preview_lock:
+            _preview.update(query="", result="", done=True)
+        return ""
+    if done:
+        return result
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        time.sleep(0.2)
+        with _preview_lock:
+            if _preview.get("query") != query:
+                return ""
+            if _preview.get("done"):
+                return str(_preview.get("result") or "")
+    return ""
+
+
 def qwen_choice(user_text: str, content: str, brain: str, practice_slot: str):
-    """Flash decides. Plus speaks only after a real tool call."""
+    """Flash talks with no tools. A check is the only way to Plus, a list, or Cursor."""
     decider = "flash" if brain == "flash" else brain
     model = QWEN_MODELS.get(decider, QWEN_FLASH)
     held = cursor_bridge.before_reply(user_text)
@@ -2035,89 +2238,44 @@ def qwen_choice(user_text: str, content: str, brain: str, practice_slot: str):
         print("promote guard", flush=True)
         yield {"type": "text", "text": guarded}
         return
+    note = ""
+    try:
+        note = cursor_bridge.context_note()
+    except Exception as err:
+        print(f"cursor note {err}", flush=True)
+    ready = preview_ready(user_text)
+    try:
+        card = memory.card(user_text, note)
+    except Exception as err:
+        print(f"card {err}", flush=True)
+        card = ""
+    if ready:
+        card += "\nJust looked up:\n" + ready[:800]
     messages: list = [
-        {
-            "role": "system",
-            "content": system_prompt(user_text, decider, practice_slot) + "\n" + CHOICE_NOTE,
-        },
-        *history[-16:],
+        {"role": "system", "content": IDENTITY + "\nStanding note:\n" + current_status()[:1200] + "\n" + card},
+        *history[-12:],
         {"role": "user", "content": content},
     ]
-    body = qwen_body(messages, None, model)
-    body["tools"] = choice_tools()
-    body["tool_choice"] = "auto"
     yield {"type": "clock", "mark": "open"}
     try:
-        text, calls = read_choice(open_qwen(body))
+        text = chat_text(open_qwen(plain_body(messages, model, reply_tokens())))
     except RuntimeError as err:
         print(f"qwen choice failed {err}", flush=True)
         yield {"type": "text", "text": "I lost that. Say it once more."}
         return
-    chosen = next((call for call in calls if accepted_call(call["name"], call["args"])), None)
-    if chosen is None:
-        forced = cursor_bridge.coerce_proposal(text, user_text) if text else ""
-        if forced:
-            print(f"cursor coerce {forced[:160]!r}", flush=True)
-            yield {"type": "text", "text": forced}
-            return
+    spoken, question = early.parse_check(text)
+    if not question:
         print(f"qwen {brain} worker={decider} choice=chat", flush=True)
-        if text:
-            yield {"type": "text", "text": text}
+        if spoken:
+            yield {"type": "text", "text": spoken}
         return
-    name = chosen["name"]
-    args = chosen["args"]
-    if name == "send_to_cursor":
-        follow = args.get("follow_up")
-        if isinstance(follow, str):
-            follow = follow.strip().lower() in {"true", "yes", "1"}
-        line = cursor_bridge.propose(str(args.get("gist") or ""), user_text, follow_up=bool(follow))
-        print(f"cursor propose {line[:160]!r}", flush=True)
-        yield {"type": "text", "text": line}
+    print(f"qwen {brain} check={question[:120]!r}", flush=True)
+    if ready and early.same_question(question, user_text):
+        yield {"type": "text", "text": ready}
         return
-    clause = ack_clause(args)
-    ack = {
-        "type": "preface",
-        "sentence": clause,
-        "detail": "Looking at the code…" if name == "look_at_code" else "Looking that up…",
-        "worker": "plus",
-    }
-    print(f"qwen {brain} worker=plus choice={name} ack={clause!r}", flush=True)
-    plus_messages = [
-        {"role": "system", "content": system_prompt(user_text, "plus", practice_slot) + "\n" + PLUS_NOTE},
-        *history[-16:],
-        {"role": "user", "content": content},
-    ]
-    if name == "web_search":
-        plus_messages.append({
-            "role": "user",
-            "content": f"He asked for this live fact: {str(args.get('query') or '').strip()}",
-        })
-        yield from qwen_live_search(plus_messages, QWEN_MODEL, ack)
-        return
-    result = look_at_code(args)
-    plus_messages.append({
-        "role": "user",
-        "content": "Lookup result:\n" + result + "\n\nSummarize that for him in a few spoken sentences.",
-    })
-
-    def opener():
-        answer = qwen_body(plus_messages, None, QWEN_MODEL)
-        answer.pop("tools", None)
-        return open_qwen(answer)
-
-    resp = None
-    try:
-        for event in open_paced(opener, ack):
-            if event.get("type") == "_open":
-                resp = event.get("out")
-            else:
-                yield event
-    except RuntimeError as err:
-        print(f"qwen plus file failed {err}", flush=True)
-        yield {"type": "text", "text": "I found the file, but the summary did not come through."}
-        return
-    summary = chat_text(resp) if resp is not None else ""
-    yield {"type": "text", "text": summary or "I found the file, but the summary did not come through."}
+    yield {"type": "text", "text": "I'll check."}
+    result = run_check(question, user_text, card)
+    yield {"type": "text", "text": result}
 
 
 def qwen_events(
@@ -2433,6 +2591,14 @@ def greeting():
     if not wav:
         return JSONResponse({"error": models["detail"]}, status_code=503)
     return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/preview")
+async def preview(request: Request):
+    """A partial sentence from the phone. May start Plus before the turn ends."""
+    body = await request.json()
+    preview_start(str(body.get("text") or ""))
+    return {"ok": True}
 
 
 @app.get("/health")

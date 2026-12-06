@@ -465,37 +465,67 @@ def _recall(user_text: str) -> list[dict]:
     return kept[:RECALL_K]
 
 
+def _stamp(row: dict) -> float:
+    at = row.get("at")
+    if isinstance(at, (int, float)):
+        return float(at)
+    return 0.0
+
+
+def _when(row: dict) -> str:
+    stamp = _stamp(row)
+    if stamp <= 0:
+        return "undated"
+    return time.strftime("%Y-%m-%d", time.localtime(stamp))
+
+
+def card(user_text: str, cursor_note: str = "") -> str:
+    """Short dated card. Newest rows always. Similar rows only when they match."""
+    remembered = store()
+    with remembered.lock:
+        fresh = [
+            row for row in remembered.rows
+            if not _is_bad_memory(row.get("text", ""))
+        ]
+        fresh.sort(key=_stamp, reverse=True)
+        newest = fresh[:5]
+        hits = remembered._search(user_text, RECALL_K)
+        older_turns = remembered.turns[:-VERBATIM_TURNS][-DIGEST_LINES:]
+    lines = ["What you know, newest first. Dates are the dates. Do not say you lack a fact that is written here."]
+    seen = set()
+    for row in newest:
+        seen.add(row.get("id"))
+        lines.append(f"{_when(row)} {_clip(row.get('text') or '', 220)}")
+    for hit in hits:
+        if hit.get("id") in seen:
+            continue
+        lines.append(f"similar {_when(hit)} {_clip(hit.get('text') or '', 220)}")
+    if older_turns:
+        shortened = []
+        for turn in older_turns:
+            shortened.append(f"He: {_clip(turn['user'], 90)} She: {_clip(turn['assistant'], 90)}")
+        lines.append("Earlier this call, shortened:\n" + "\n".join(shortened))
+    try:
+        import desk as desk_mod
+
+        lines.append(desk_mod.index_line())
+        topic = desk_mod.topic_line()
+        if topic:
+            lines.append(topic)
+    except Exception:
+        pass
+    if cursor_note.strip():
+        lines.append(cursor_note.strip()[:800])
+    return "\n".join(lines)
+
+
 def brief(user_text: str, cursor_note: str = "") -> str:
-    """Text appended to the system prompt for this turn. Empty if there is nothing to add."""
-    parts = [
-        "Use this to answer him. Do not invent anything that is not written here. "
-        "A greeting stays a greeting. Recent turns follow as messages; this is the older part."
-    ]
+    """The short card for this turn."""
+    text = card(user_text, cursor_note)
     profile = profile_text()
     if profile:
-        parts.append("Profile:\n" + profile)
-    older = digest()
-    if older:
-        parts.append("Earlier this call, before the recent turns:\n" + older)
-    hits = _recall(user_text)
-    anchor = _anchor_fact(user_text, hits)
-    if anchor:
-        parts.append(anchor)
-    if hits:
-        print(f"memory recall n={len(hits)} top={hits[0]['score']:.2f}", flush=True)
-        lines = []
-        for hit in hits:
-            lines.append(f"[{hit.get('kind') or 'note'} {hit['score']:.2f}] {_clip(hit['text'], 700)}")
-        parts.append(
-            "Recalled passages from past calls and notes. If a passage names a person, place, "
-            "or decision he is asking about, answer from that passage. Do not claim you lack memory "
-            "when the name is here:\n" + "\n".join(lines)
-        )
-    if cursor_note.strip():
-        parts.append(cursor_note.strip())
-    if len(parts) == 1:
-        return ""
-    return "\n\n".join(parts)
+        text = "Profile:\n" + profile + "\n\n" + text
+    return text
 
 
 def prune_bad_chunks() -> int:

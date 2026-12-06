@@ -810,6 +810,7 @@ enum CallLoop {
         captionWindow = rolled.window
         guard !rolled.display.isEmpty else { return }
         showYou(rolled.display, live: true)
+        postPreview(rolled.display)
     }
 
     @discardableResult
@@ -1336,6 +1337,24 @@ enum CallLoop {
             data.append(Data(bytes: &endian, count: 2))
         }
         return data
+    }
+
+    /// The rolling caption, so Plus can start before the sentence is finished.
+    /// The installed app only does this after a rebuild. The server ignores a miss.
+    private static var lastPreview = ""
+
+    private static func postPreview(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 12, trimmed != lastPreview else { return }
+        lastPreview = trimmed
+        Task {
+            var request = authorized("/preview")
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("phone", forHTTPHeaderField: "X-Atlas-Mouth")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: ["text": trimmed])
+            _ = try? await session.data(for: request)
+        }
     }
 
     private static func postHear(_ wav: Data) async -> String {
